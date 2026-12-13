@@ -26,7 +26,8 @@ pub use config::{HostRuntimeConfig, L3bRuntimeConfig};
 pub use efflab_agent_contract::{ApprovedMcpConfig, McpServerSpec};
 pub use event_sink::{KitEventSink, ValidatedKitEventSink};
 pub use llm_channel::{
-    ChannelChange, LlmChannelError, LlmChannelManager, LlmChannelService, SetLlmChannelRequest,
+    ChannelChange, LlmChannelError, LlmChannelManager, LlmChannelService, LlmProbeResult,
+    SetLlmChannelRequest,
 };
 pub use llm_loopback::{
     BindingContext, BindingToken, BindingTokenRegistry, L3bLoopback, L3bLoopbackError,

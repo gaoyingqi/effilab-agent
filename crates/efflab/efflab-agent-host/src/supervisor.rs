@@ -26,7 +26,9 @@ use efflab_agent_contract::{
 };
 #[cfg(not(windows))]
 use xai_tty_utils::detach_std_command;
-use xai_tty_utils::{ProcessGroup, ProcessScope, detach_std_command_suspended};
+#[cfg(windows)]
+use xai_tty_utils::detach_std_command_suspended;
+use xai_tty_utils::{ProcessGroup, ProcessScope};
 
 use crate::HostRuntimeConfig;
 use crate::app_port::ApprovedMcpSpecV1;

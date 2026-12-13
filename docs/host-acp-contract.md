@@ -209,7 +209,7 @@ RuntimeConfigV1 字段为闭集（`deny_unknown_fields`）：
 | `runtime_revision` | 不含自身的规范化 JSON 之 SHA-256 摘要（`sha256:…`）；sidecar 加载时按固定字段顺序重算，不匹配即拒绝启动 |
 | `session_store_version` | 固定 `1` |
 | `session_cwd` | 绝对 UTF-8、无 `..`、≤4096 字节，必须与 `--session-cwd` 精确一致 |
-| `model.model_id` | 匹配 `^[A-Za-z0-9._:-]+$` 且 ≤128 字符 |
+| `model.model_id` | 匹配 `^[A-Za-z0-9._:/-]+$` 且 ≤128 字符；允许网关 `vendor/model`（如 `qd/Qwen4-Max`） |
 | `model.base_url` | 字面量 loopback HTTP 且 path 精确为 `/v1` |
 | `model.backend` | 固定 `chat_completions` |
 | `model.token_env` | 固定 `EFFLAB_L3B_BIND` |

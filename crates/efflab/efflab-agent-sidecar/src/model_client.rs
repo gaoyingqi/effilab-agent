@@ -13,7 +13,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use efflab_agent_contract::{LoopbackModelSpec, RuntimeConfig, is_literal_loopback_http_url};
+use efflab_agent_contract::{
+    LoopbackModelSpec, MAX_RUNTIME_MODEL_ID_CHARS, RuntimeConfig, is_literal_loopback_http_url,
+    is_valid_runtime_model_id,
+};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -516,21 +519,13 @@ fn endpoint_for_model(model: &LoopbackModelSpec) -> Result<reqwest::Url, ModelEr
     if model.model_id.is_empty() {
         return Err(model_contract_error("empty_model_id", ""));
     }
-    if !model
-        .model_id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-    {
-        return Err(model_contract_error(
-            "invalid_model_id_charset",
-            &model.model_id,
-        ));
-    }
-    if model.model_id.chars().count() > 128 {
-        return Err(model_contract_error(
-            "model_id_too_long",
-            &format!("len={}", model.model_id.chars().count()),
-        ));
+    if !is_valid_runtime_model_id(&model.model_id) {
+        let reason = if model.model_id.chars().count() > MAX_RUNTIME_MODEL_ID_CHARS {
+            "model_id_too_long"
+        } else {
+            "invalid_model_id_charset"
+        };
+        return Err(model_contract_error(reason, &model.model_id));
     }
     if !is_literal_loopback_http_url(&model.base_url) {
         return Err(model_contract_error(
@@ -609,6 +604,27 @@ mod tests {
         let error = model_contract_error("invalid_response", "prompt-and-endpoint-secret");
         assert_eq!(error, ModelError::InvalidResponse);
         assert_eq!(error.to_string(), "invalid model response");
+    }
+
+    /// grok-cli 兼容的 `vendor/model` 标识必须能构造 L3b client。
+    #[test]
+    fn endpoint_for_model_accepts_vendor_slash_model_id() {
+        let mut model = test_model_spec("http://127.0.0.1:4312/v1");
+        model.model_id = "qd/Qwen4-Max".to_owned();
+        let endpoint = endpoint_for_model(&model).expect("vendor/model 必须可通过 charset 校验");
+        assert_eq!(
+            endpoint.as_str(),
+            "http://127.0.0.1:4312/v1/chat/completions"
+        );
+    }
+
+    /// 空格等非标识字符仍须拒绝，避免 charset 放开后无下限。
+    #[test]
+    fn endpoint_for_model_rejects_space_in_model_id() {
+        let mut model = test_model_spec("http://127.0.0.1:4312/v1");
+        model.model_id = "bad model".to_owned();
+        let error = endpoint_for_model(&model).expect_err("空格仍须拒绝");
+        assert_eq!(error, ModelError::InvalidResponse);
     }
 }
 

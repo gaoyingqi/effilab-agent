@@ -19,9 +19,10 @@ pub use model::{
     RUNTIME_SCHEMA_VERSION_V2, RuntimeConfig, RuntimeConfigV1, RuntimeConfigV2, SidecarModelSpec,
 };
 pub use render::{
-    RUNTIME_CONFIG_V1_FILENAME, RUNTIME_CONFIG_V2_FILENAME, is_literal_loopback_http_url,
-    load_runtime_config_v1, load_runtime_config_v1_from_str, load_runtime_config_v2,
-    load_runtime_config_v2_from_str, render_authoritative_config, render_runtime_config_v1,
-    render_runtime_config_v2, validate_authoritative_config, validate_session_cwd,
+    MAX_RUNTIME_MODEL_ID_CHARS, RUNTIME_CONFIG_V1_FILENAME, RUNTIME_CONFIG_V2_FILENAME,
+    is_literal_loopback_http_url, is_valid_runtime_model_id, load_runtime_config_v1,
+    load_runtime_config_v1_from_str, load_runtime_config_v2, load_runtime_config_v2_from_str,
+    render_authoritative_config, render_runtime_config_v1, render_runtime_config_v2,
+    validate_authoritative_config, validate_session_cwd,
 };
 pub use stdio_mcp::deny_stdio_mcp;

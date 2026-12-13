@@ -23,7 +23,8 @@ const RUNTIME_SESSION_STORE_VERSION: u32 = 1;
 const RUNTIME_BACKEND: &str = "chat_completions";
 const RUNTIME_TOKEN_ENV: &str = "EFFLAB_L3B_BIND";
 const MAX_RUNTIME_PATH_BYTES: usize = 4096;
-const MAX_RUNTIME_MODEL_ID_CHARS: usize = 128;
+/// BYOK 上游模型标识允许的最大字符数。
+pub const MAX_RUNTIME_MODEL_ID_CHARS: usize = 128;
 /// 产品系统提示词的字节上限，避免把无界文本写入 sidecar 启动配置。
 const MAX_SYSTEM_PROMPT_BYTES: usize = 32_768;
 
@@ -342,12 +343,10 @@ fn validate_runtime_common(
     if model_id.is_empty() {
         bail!("model.model_id 不能为空");
     }
-    if model_id.chars().count() > MAX_RUNTIME_MODEL_ID_CHARS
-        || !model_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-    {
-        bail!("model.model_id 必须匹配 ^[A-Za-z0-9._:-]+$ 且不超过 128 个字符");
+    if !is_valid_runtime_model_id(model_id) {
+        bail!(
+            "model.model_id 必须匹配 ^[A-Za-z0-9._:/-]+$ 且不超过 {MAX_RUNTIME_MODEL_ID_CHARS} 个字符"
+        );
     }
     if model.backend != RUNTIME_BACKEND {
         bail!("model.backend 必须为 {RUNTIME_BACKEND}");
@@ -586,6 +585,22 @@ impl Sha256 {
         }
         digest
     }
+}
+
+/// 判断 Host 写入 sidecar 的 `model.model_id` 是否合法。
+///
+/// 允许 OpenAI 风格 `gpt-4o-mini`，以及网关常用的 `vendor/model`
+///（如 grok-cli `[model.qwen4] model = "qd/Qwen4-Max"`）。
+pub fn is_valid_runtime_model_id(model_id: &str) -> bool {
+    let count = model_id.chars().count();
+    count > 0
+        && count <= MAX_RUNTIME_MODEL_ID_CHARS
+        && model_id.bytes().all(is_runtime_model_id_byte)
+}
+
+/// ASCII 字母数字，以及 `.` `_` `:` `-` `/`；`/` 用于 `vendor/model` 网关标识。
+fn is_runtime_model_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-' | b'/')
 }
 
 /// 渲染 runtime schema 的 TOML 字符串，不应用旧权威配置的环境变量转义规则。

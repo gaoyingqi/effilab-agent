@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::app_port::{
@@ -78,6 +80,26 @@ pub struct ChannelChange {
     pub view: LlmChannelView,
 }
 
+/// 对已提交 BYOK Channel 发送 `hi` 的连通性探测结果。
+///
+/// 只含模型回复摘要，不含 URL、密钥或上游错误原文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmProbeResult {
+    /// 模型回复截断后的可见摘要；空字符串表示上游成功但没有文本。
+    pub excerpt: String,
+}
+
+/// 探测出站的连接超时；避免设置页按钮永久卡住。
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 探测整单超时，覆盖连接与首包。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 设置页展示的回复摘要上限（Unicode 标量）。
+const PROBE_MAX_EXCERPT_CHARS: usize = 200;
+/// 探测使用的固定用户文本，避免把设置页变成自由对话入口。
+const PROBE_USER_MESSAGE: &str = "hi";
+/// 探测只需要确认模型能回，限制生成长度。
+const PROBE_MAX_TOKENS: u32 = 32;
+
 /// 交给 HostRuntime scope actor 的一次真实启动结果。
 ///
 /// 进程仍由 Supervisor slot 管理；该结构只移交 actor 独占所需的 stdin/stdout 与
@@ -111,6 +133,12 @@ pub enum LlmChannelError {
     RestartFailed,
     /// L3b 监听或进程启动失败；新的 committed view 仍然有效，需重启应用。
     LifecycleFailed,
+    /// 已提交 Channel 的连通性探测被上游拒绝（HTTP 401/403）。
+    ProbeUnauthorized,
+    /// 已提交 Channel 的连通性探测超时。
+    ProbeTimeout,
+    /// 已提交 Channel 的连通性探测失败（网络、非成功状态或无法解析回复）。
+    ProbeFailed,
 }
 
 impl LlmChannelError {
@@ -127,6 +155,9 @@ impl LlmChannelError {
             Self::StateUnavailable => "state_unavailable",
             Self::RestartFailed => "restart_failed",
             Self::LifecycleFailed => "lifecycle_failed",
+            Self::ProbeUnauthorized => "probe_unauthorized",
+            Self::ProbeTimeout => "probe_timeout",
+            Self::ProbeFailed => "probe_failed",
         }
     }
 
@@ -160,6 +191,22 @@ impl LlmChannelError {
                 retryable: false,
                 retry_after_ms: None,
             },
+            Self::ProbeUnauthorized => KitError::non_retryable(
+                "probe_unauthorized",
+                "The LLM Channel rejected the probe; check the API Key",
+            ),
+            Self::ProbeTimeout => KitError {
+                code: "probe_timeout".to_string(),
+                message: "The LLM Channel probe timed out".to_string(),
+                details: None,
+                request_id: None,
+                retryable: true,
+                retry_after_ms: None,
+            },
+            Self::ProbeFailed => KitError::non_retryable(
+                "probe_failed",
+                "The LLM Channel probe failed; check the Endpoint, model name, and API Key",
+            ),
         }
     }
 }
@@ -178,6 +225,9 @@ impl fmt::Display for LlmChannelError {
             Self::StateUnavailable => "LLM Channel state is unavailable",
             Self::RestartFailed => "Failed to restart sidecars in bulk",
             Self::LifecycleFailed => "L3b or sidecar lifecycle failed",
+            Self::ProbeUnauthorized => "LLM Channel probe was unauthorized",
+            Self::ProbeTimeout => "LLM Channel probe timed out",
+            Self::ProbeFailed => "LLM Channel probe failed",
         };
         formatter.write_str(text)
     }
@@ -382,6 +432,62 @@ impl LlmChannelManager {
             }
             LlmChannelConfig::Relay { enabled: false, .. } | LlmChannelConfig::Unconfigured => {
                 Err(LlmChannelError::Unconfigured)
+            }
+        }
+    }
+
+    /// 对已提交 BYOK Channel 发送固定 `hi` 探测；不接受调用方 URL 或明文 Key。
+    pub fn probe_hi(&self) -> Result<LlmProbeResult, LlmChannelError> {
+        let (model_id, revision) = self.sidecar_model()?;
+        let upstream = self.resolve_for_revision(revision)?;
+        let url = chat_completions_url(&upstream.base_url)?;
+        let authorization = probe_authorization_header(upstream.api_key.expose())?;
+        let body = json!({
+            "model": model_id,
+            "messages": [{ "role": "user", "content": PROBE_USER_MESSAGE }],
+            "max_tokens": PROBE_MAX_TOKENS,
+            "stream": false,
+        });
+        log::info!("LLM Channel probe started");
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(PROBE_CONNECT_TIMEOUT)
+            .timeout(PROBE_TIMEOUT)
+            .build()
+            .map_err(|_| LlmChannelError::ProbeFailed)?;
+        let response = client
+            .post(url)
+            .header(AUTHORIZATION, authorization)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send();
+        match response {
+            Ok(response) => {
+                let status = response.status();
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    log::info!("LLM Channel probe rejected status={}", status.as_u16());
+                    return Err(LlmChannelError::ProbeUnauthorized);
+                }
+                if !status.is_success() {
+                    log::info!("LLM Channel probe failed status={}", status.as_u16());
+                    return Err(LlmChannelError::ProbeFailed);
+                }
+                let payload: Value = response.json().map_err(|_| LlmChannelError::ProbeFailed)?;
+                let excerpt = extract_probe_excerpt(&payload)?;
+                log::info!(
+                    "LLM Channel probe completed excerpt_chars={}",
+                    excerpt.chars().count()
+                );
+                Ok(LlmProbeResult { excerpt })
+            }
+            Err(error) if error.is_timeout() || error.is_connect() => {
+                log::info!("LLM Channel probe timed out");
+                Err(LlmChannelError::ProbeTimeout)
+            }
+            Err(_) => {
+                log::info!("LLM Channel probe failed");
+                Err(LlmChannelError::ProbeFailed)
             }
         }
     }
@@ -648,6 +754,64 @@ fn validate_byok_identity_shape(
     validate_byok_url_shape(base_url, allow_loopback_llm).map(|_| ())
 }
 
+/// 由已提交 base_url 构造 Chat Completions 地址；不改写 host，也不接受调用方 URL。
+fn chat_completions_url(base_url: &str) -> Result<Url, LlmChannelError> {
+    let mut url = Url::parse(base_url).map_err(|_| LlmChannelError::InvalidRequest)?;
+    if url.host_str().is_none() || !matches!(url.scheme(), "http" | "https") {
+        return Err(LlmChannelError::InvalidRequest);
+    }
+    let base_path = url.path().trim_end_matches('/');
+    let path = if base_path.is_empty() {
+        "/chat/completions".to_string()
+    } else {
+        format!("{base_path}/chat/completions")
+    };
+    url.set_path(&path);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// 构建探测出站 Authorization；字节只活到 reqwest 复制 header 为止。
+fn probe_authorization_header(secret: &[u8]) -> Result<HeaderValue, LlmChannelError> {
+    let mut bytes = Vec::with_capacity(b"Bearer ".len() + secret.len());
+    bytes.extend_from_slice(b"Bearer ");
+    bytes.extend_from_slice(secret);
+    HeaderValue::from_bytes(&bytes).map_err(|_| LlmChannelError::UnsealFailed)
+}
+
+/// 从 Chat Completions JSON 抽出短摘要；解析失败不回传上游原文。
+fn extract_probe_excerpt(value: &Value) -> Result<String, LlmChannelError> {
+    let choices = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or(LlmChannelError::ProbeFailed)?;
+    let choice = choices.first().ok_or(LlmChannelError::ProbeFailed)?;
+    let content = choice
+        .get("message")
+        .and_then(|message| message.get("content"));
+    let text = match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| part.as_str().map(str::to_owned))
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        Some(Value::Null) | None => String::new(),
+        Some(_) => return Err(LlmChannelError::ProbeFailed),
+    };
+    Ok(text
+        .chars()
+        .take(PROBE_MAX_EXCERPT_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string())
+}
+
 /// 同步设置/启动路径等待 DNS 的最长时间；到期后候选一律 fail-closed。
 const SYNC_DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -877,6 +1041,11 @@ impl LlmChannelService {
     /// 返回不含凭据的当前 committed view。
     pub fn view(&self) -> Result<LlmChannelView, LlmChannelError> {
         self.manager.view()
+    }
+
+    /// 对已提交 BYOK Channel 发送固定 `hi` 探测；不接受调用方 URL 或明文 Key。
+    pub fn probe_hi(&self) -> Result<LlmProbeResult, LlmChannelError> {
+        self.manager.probe_hi()
     }
 
     /// 返回已有 L3b 的监听地址；未配置或尚无 scope launch 时为 `None`。
@@ -1240,5 +1409,23 @@ mod tests {
                 vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 444)]
             );
         }
+    }
+
+    #[test]
+    fn chat_completions_url_appends_to_base_path() {
+        let url = super::chat_completions_url("http://127.0.0.1:8080/v1")
+            .expect("合法 http base_url 必须可拼接");
+        assert_eq!(url.as_str(), "http://127.0.0.1:8080/v1/chat/completions");
+    }
+
+    #[test]
+    fn extract_probe_excerpt_truncates_and_trims() {
+        let payload = serde_json::json!({
+            "choices": [{ "message": { "content": "  hello from probe  " } }]
+        });
+        assert_eq!(
+            super::extract_probe_excerpt(&payload).expect("合法回复必须抽出摘要"),
+            "hello from probe"
+        );
     }
 }

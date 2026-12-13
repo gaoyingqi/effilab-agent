@@ -548,6 +548,21 @@ fn runtime_config_rejects_invalid_fixed_values_and_model_id_with_field_errors() 
     assert!(error.to_string().contains("model.model_id"));
 }
 
+/// OpenAI 兼容网关常用 `vendor/model`（如 grok-cli 的 `qd/Qwen4-Max`），必须能渲染并回读。
+#[test]
+fn runtime_config_accepts_vendor_slash_model_id() {
+    let mut config = runtime_config_v2_fixture();
+    config.model.model_id = "qd/Qwen4-Max".to_owned();
+    let rendered =
+        render_runtime_config_v2(&config).expect("vendor/model 形式的 BYOK 模型名必须可渲染");
+    assert!(
+        rendered.contains("model_id = \"qd/Qwen4-Max\""),
+        "渲染结果必须保留斜杠模型名: {rendered}"
+    );
+    let parsed = load_runtime_config_v2_from_str(&rendered).expect("vendor/model 形式必须可回读");
+    assert_eq!(parsed.model.model_id, "qd/Qwen4-Max");
+}
+
 #[test]
 fn runtime_config_rejects_invalid_cwd_and_model_base_url_with_field_errors() {
     let (_fixture, config) = loaded_fixture("runtime_config_v1_empty.toml");

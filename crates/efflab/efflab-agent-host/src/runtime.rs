@@ -22,7 +22,9 @@ use crate::acp_runtime::{
 };
 use crate::app_port::{ApprovedMcpSpec, HostApp, ScopeId};
 use crate::event_sink::KitEventSink;
-use crate::llm_channel::{LaunchedScope, LlmChannelError, LlmChannelService, SetLlmChannelRequest};
+use crate::llm_channel::{
+    LaunchedScope, LlmChannelError, LlmChannelService, LlmProbeResult, SetLlmChannelRequest,
+};
 use crate::projector::Projector;
 use crate::protocol::{
     Capability, CapabilityLimits, KIT_SCHEMA_VERSION, KitBlock, KitCommand, KitError,
@@ -887,6 +889,25 @@ impl HostRuntime {
             .as_ref()
             .map(Arc::clone)
             .map_err(|error| error.as_kit_error())
+    }
+
+    /// 产品设置页连通性探测：对已提交 Channel 发送固定 `hi`，不走 Kit L1。
+    pub fn probe_llm_channel(&self) -> Result<LlmProbeResult, KitError> {
+        let started_at = Instant::now();
+        log::info!("Host Agent Kit probe_llm_channel started");
+        let result = self.channel_service()?.probe_hi().map_err(channel_error);
+        let elapsed_ms = started_at.elapsed().as_millis();
+        match &result {
+            Ok(_) => {
+                log::info!("Host Agent Kit probe_llm_channel completed elapsed_ms={elapsed_ms}")
+            }
+            Err(error) => log::error!(
+                "Host Agent Kit probe_llm_channel failed error_code={} retryable={} elapsed_ms={elapsed_ms}",
+                error.code,
+                error.retryable
+            ),
+        }
+        result
     }
 
     /// 对话命令的统一 NOKEY 门：在任何路径、监听或 spawn 之前 fail-closed。
