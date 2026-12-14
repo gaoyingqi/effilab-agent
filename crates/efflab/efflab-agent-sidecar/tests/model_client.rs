@@ -523,7 +523,7 @@ async fn rejects_disconnect_before_done() {
         .await
         .expect("HTTP 200 应先返回 stream");
     assert_eq!(next_text(&mut stream).await, "partial");
-    assert!(matches!(stream.recv().await, Err(ModelError::Http { .. })));
+    assert!(matches!(stream.recv().await, Err(ModelError::Transport)));
 }
 
 #[tokio::test]

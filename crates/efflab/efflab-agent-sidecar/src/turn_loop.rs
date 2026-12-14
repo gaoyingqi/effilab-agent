@@ -65,8 +65,8 @@ pub enum TurnLoopError {
     Session,
     /// 当前 session 是只读 legacy session。
     ReadOnly,
-    /// 模型 client 返回了不可继续的错误。
-    Model,
+    /// 模型 client 返回了不可继续的错误；payload 是稳定 Kit 码。
+    Model(&'static str),
     /// ACP gateway 已关闭或通知无法入队。
     Transport,
     /// 模型请求的工具不在审核后的 ready 交集内。
@@ -82,7 +82,7 @@ impl TurnLoopError {
             Self::SessionNotFound => "turn_session_not_found",
             Self::Session => "turn_session_error",
             Self::ReadOnly => "turn_session_read_only",
-            Self::Model => "turn_model_error",
+            Self::Model(code) => code,
             Self::Transport => "turn_transport_error",
             Self::ToolRejected => "turn_tool_rejected",
             Self::Permission => "turn_permission_error",
@@ -351,7 +351,12 @@ impl TurnLoop {
                         "Model turn request failed"
                     );
                     return self
-                        .finish_failed(session_id, prompt_id, &control, TurnLoopError::Model)
+                        .finish_failed(
+                            session_id,
+                            prompt_id,
+                            &control,
+                            TurnLoopError::Model(error.code()),
+                        )
                         .await;
                 }
             };
@@ -368,7 +373,7 @@ impl TurnLoop {
                                     session_id,
                                     prompt_id,
                                     &control,
-                                    TurnLoopError::Model,
+                                    TurnLoopError::Model("llm_response_too_large"),
                                 )
                                 .await;
                         }
@@ -411,7 +416,7 @@ impl TurnLoop {
                                     session_id,
                                     prompt_id,
                                     &control,
-                                    TurnLoopError::Model,
+                                    TurnLoopError::Model("llm_response_too_large"),
                                 )
                                 .await;
                         }
@@ -446,7 +451,12 @@ impl TurnLoop {
                             "Model SSE stream failed"
                         );
                         return self
-                            .finish_failed(session_id, prompt_id, &control, TurnLoopError::Model)
+                            .finish_failed(
+                                session_id,
+                                prompt_id,
+                                &control,
+                                TurnLoopError::Model(error.code()),
+                            )
                             .await;
                     }
                 }

@@ -1203,16 +1203,17 @@ impl acp::Agent for MinimalAgent {
     }
 }
 
-/// 将 turn loop 稳定错误映射到不含正文的 ACP error。
+/// 将 turn loop 稳定错误映射到不含正文的 ACP error；message 只放固定 Kit 码。
 fn turn_error_to_acp(error: TurnLoopError) -> acp::Error {
     match error {
-        TurnLoopError::SessionNotFound => rejected_params("session_not_found"),
-        TurnLoopError::ReadOnly => rejected_params("session_read_only"),
+        TurnLoopError::SessionNotFound | TurnLoopError::ReadOnly => {
+            acp::Error::new(-32602, error.code())
+        }
         TurnLoopError::Session
-        | TurnLoopError::Model
+        | TurnLoopError::Model(_)
         | TurnLoopError::Transport
         | TurnLoopError::ToolRejected
-        | TurnLoopError::Permission => acp::Error::internal_error(),
+        | TurnLoopError::Permission => acp::Error::new(-32603, error.code()),
     }
 }
 
@@ -1236,14 +1237,32 @@ fn replay_tool_status(status: &str) -> acp::ToolCallStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{MinimalAgent, RuntimeState};
+    use super::{MinimalAgent, RuntimeState, turn_error_to_acp};
     use crate::model_client::HttpModelClient;
     use crate::session_store::SessionRepository;
+    use crate::turn_loop::TurnLoopError;
     use agent_client_protocol as acp;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    /// ACP 错误 message 必须是稳定 Kit 码，不得回落成 Internal error。
+    #[test]
+    fn turn_error_to_acp_puts_stable_kit_code_in_message() {
+        let timeout = turn_error_to_acp(TurnLoopError::Model("llm_timeout"));
+        assert_eq!(timeout.message, "llm_timeout");
+        assert_eq!(i32::from(timeout.code), -32603);
+        assert!(timeout.data.is_none());
+
+        let unauthorized = turn_error_to_acp(TurnLoopError::Model("llm_unauthorized"));
+        assert_eq!(unauthorized.message, "llm_unauthorized");
+
+        let not_found = turn_error_to_acp(TurnLoopError::SessionNotFound);
+        assert_eq!(not_found.message, "turn_session_not_found");
+        assert_eq!(i32::from(not_found.code), -32602);
+        assert!(not_found.data.is_none());
+    }
 
     /// 未知 session 的 cancel 不得因为 repository 已安装而分配 latch。
     #[tokio::test]

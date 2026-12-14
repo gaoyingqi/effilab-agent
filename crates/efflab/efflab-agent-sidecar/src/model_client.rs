@@ -277,7 +277,11 @@ impl fmt::Debug for ModelToolCall {
 pub enum ModelError {
     /// 响应头、SSE JSON 或 delta 结构不符合合同。
     InvalidResponse,
-    /// HTTP 或传输失败；状态为 0 表示没有可用 HTTP 状态码。
+    /// 连接、首包、帧或总时长超时。
+    Timeout,
+    /// 连不上、断流或非超时传输失败。
+    Transport,
+    /// 上游返回了非成功 HTTP 状态；只保留状态码，不含响应体。
     Http { status: u16 },
     /// 调用方取消了当前 turn。
     Cancelled,
@@ -286,14 +290,32 @@ pub enum ModelError {
 }
 
 impl ModelError {
-    /// 返回只包含固定字面量的模型错误码，供安全日志使用。
+    /// 返回只包含固定字面量的 Kit 错误码，供 ACP message、日志和产品上报共用。
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::InvalidResponse => "invalid_response",
-            Self::Http { .. } => "http_error",
+            Self::InvalidResponse => "llm_protocol_error",
+            Self::Timeout => "llm_timeout",
+            Self::Transport => "llm_network_error",
             Self::Cancelled => "cancelled",
-            Self::ResponseTooLarge => "response_too_large",
+            Self::ResponseTooLarge => "llm_response_too_large",
+            Self::Http { status } => match *status {
+                401 | 403 => "llm_unauthorized",
+                404 => "model_unavailable",
+                408 | 504 => "llm_timeout",
+                413 => "llm_response_too_large",
+                429 => "llm_rate_limited",
+                500..=599 => "llm_upstream_error",
+                _ => "llm_protocol_error",
+            },
         }
+    }
+
+    /// 客户端是否可以按码自动重试；鉴权、协议和模型名错误不可重试。
+    pub(crate) fn retryable(&self) -> bool {
+        matches!(
+            self.code(),
+            "llm_timeout" | "llm_network_error" | "llm_rate_limited" | "llm_upstream_error"
+        )
     }
 }
 
@@ -301,7 +323,8 @@ impl fmt::Display for ModelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidResponse => formatter.write_str("invalid model response"),
-            Self::Http { status: 0 } => formatter.write_str("model HTTP transport failed"),
+            Self::Timeout => formatter.write_str("model request timed out"),
+            Self::Transport => formatter.write_str("model HTTP transport failed"),
             Self::Http { status } => write!(formatter, "model HTTP status {status}"),
             Self::Cancelled => formatter.write_str("model turn cancelled"),
             Self::ResponseTooLarge => formatter.write_str("model response too large"),
@@ -390,7 +413,7 @@ impl HttpModelClient {
         let authorization = self.authorization_header()?;
         let client = self.client.as_ref().ok_or_else(|| {
             tracing::debug!(event = "l3b_http_client_missing", "L3b HTTP client 未构造");
-            ModelError::Http { status: 0 }
+            ModelError::Transport
         })?;
         let endpoint = self
             .endpoint
@@ -425,10 +448,10 @@ impl HttpModelClient {
             Err(_) => {
                 tracing::debug!(
                     event = "l3b_http_transport_failed",
-                    error_code = "l3b_http_transport_failed",
+                    error_code = "llm_network_error",
                     "L3b HTTP 传输失败"
                 );
-                return Err(ModelError::Http { status: 0 });
+                return Err(ModelError::Transport);
             }
         };
 
@@ -573,10 +596,10 @@ fn build_http_client() -> Result<reqwest::Client, ModelError> {
         .map_err(|_| {
             tracing::debug!(
                 event = "l3b_http_client_build_failed",
-                error_code = "l3b_http_client_build_failed",
+                error_code = "llm_network_error",
                 "构造 L3b HTTP client 失败"
             );
-            ModelError::Http { status: 0 }
+            ModelError::Transport
         })
 }
 
@@ -604,6 +627,56 @@ mod tests {
         let error = model_contract_error("invalid_response", "prompt-and-endpoint-secret");
         assert_eq!(error, ModelError::InvalidResponse);
         assert_eq!(error.to_string(), "invalid model response");
+    }
+
+    /// 简体中文注释：模型失败必须落到稳定 Kit 码，供 ACP message / 上报 / 前端共用。
+    #[test]
+    fn kit_code_maps_http_timeout_transport_and_protocol_classes() {
+        assert_eq!(ModelError::InvalidResponse.code(), "llm_protocol_error");
+        assert_eq!(ModelError::Timeout.code(), "llm_timeout");
+        assert_eq!(ModelError::Transport.code(), "llm_network_error");
+        assert_eq!(
+            ModelError::ResponseTooLarge.code(),
+            "llm_response_too_large"
+        );
+        assert_eq!(ModelError::Cancelled.code(), "cancelled");
+        assert_eq!(ModelError::Http { status: 401 }.code(), "llm_unauthorized");
+        assert_eq!(ModelError::Http { status: 403 }.code(), "llm_unauthorized");
+        assert_eq!(ModelError::Http { status: 404 }.code(), "model_unavailable");
+        assert_eq!(ModelError::Http { status: 408 }.code(), "llm_timeout");
+        assert_eq!(
+            ModelError::Http { status: 413 }.code(),
+            "llm_response_too_large"
+        );
+        assert_eq!(ModelError::Http { status: 429 }.code(), "llm_rate_limited");
+        assert_eq!(
+            ModelError::Http { status: 400 }.code(),
+            "llm_protocol_error"
+        );
+        assert_eq!(
+            ModelError::Http { status: 422 }.code(),
+            "llm_protocol_error"
+        );
+        assert_eq!(
+            ModelError::Http { status: 307 }.code(),
+            "llm_protocol_error"
+        );
+        assert_eq!(
+            ModelError::Http { status: 500 }.code(),
+            "llm_upstream_error"
+        );
+        assert_eq!(
+            ModelError::Http { status: 503 }.code(),
+            "llm_upstream_error"
+        );
+        assert_eq!(ModelError::Http { status: 504 }.code(), "llm_timeout");
+        assert!(!ModelError::InvalidResponse.retryable());
+        assert!(ModelError::Timeout.retryable());
+        assert!(ModelError::Transport.retryable());
+        assert!(ModelError::Http { status: 429 }.retryable());
+        assert!(ModelError::Http { status: 500 }.retryable());
+        assert!(!ModelError::Http { status: 401 }.retryable());
+        assert!(!ModelError::Http { status: 400 }.retryable());
     }
 
     /// grok-cli 兼容的 `vendor/model` 标识必须能构造 L3b client。
@@ -776,7 +849,7 @@ impl ModelStream {
                     frame_data_bytes = self.frame_data.len(),
                     "L3b SSE 在 [DONE] 前结束"
                 );
-                return self.fail(ModelError::Http { status: 0 });
+                return self.fail(ModelError::Transport);
             };
             self.first_chunk_seen = true;
             if let Err(error) = self.push_response_bytes(&chunk) {
@@ -798,7 +871,7 @@ impl ModelStream {
         };
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(ModelError::Http { status: 0 });
+            return Err(ModelError::Timeout);
         }
         let wait = phase_timeout.min(remaining);
         let chunk_future = response.chunk();
@@ -814,23 +887,24 @@ impl ModelStream {
                 Err(_) => {
                     tracing::debug!(
                         event = "l3b_sse_chunk_failed",
-                        error_code = "l3b_sse_chunk_failed",
+                        error_code = "llm_network_error",
                         first_chunk_seen = self.first_chunk_seen,
                         response_bytes = self.response_bytes,
                         "L3b SSE chunk 读取失败"
                     );
-                    Err(ModelError::Http { status: 0 })
+                    Err(ModelError::Transport)
                 }
             },
             _ = cancel.cancelled() => Err(ModelError::Cancelled),
             _ = &mut timer => {
                 tracing::debug!(
                     event = "l3b_sse_timeout",
+                    error_code = "llm_timeout",
                     first_chunk_seen = self.first_chunk_seen,
                     response_bytes = self.response_bytes,
                     "L3b SSE 读取超时"
                 );
-                Err(ModelError::Http { status: 0 })
+                Err(ModelError::Timeout)
             }
         }
     }

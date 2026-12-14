@@ -79,6 +79,27 @@ const CONTEXT_USAGE_METHOD: &str = "x.ai/context_usage";
 /// `KitBlock::ContextUsage` 在同一会话内的固定合并键；sequence 仍单调递增。
 const CONTEXT_USAGE_BLOCK_ID: &str = "context_usage";
 
+/// ACP / sidecar 允许透传到产品的稳定错误码；其它 message 一律收成 `turn_error`，避免把密钥或响应体当 code。
+const PROMPT_ERROR_CODE_ALLOWLIST: &[&str] = &[
+    "llm_unauthorized",
+    "model_unavailable",
+    "llm_rate_limited",
+    "llm_timeout",
+    "llm_network_error",
+    "llm_protocol_error",
+    "llm_upstream_error",
+    "llm_response_too_large",
+    "turn_model_error",
+    "turn_session_not_found",
+    "turn_session_read_only",
+    "turn_session_error",
+    "turn_transport_error",
+    "turn_tool_rejected",
+    "turn_permission_error",
+    "cancelled",
+    "sidecar_unavailable",
+];
+
 /// 把 sidecar 稳定错误码转成用户可读提示，不暴露内部实现名词。
 fn turn_failure_user_message(code: &str) -> &'static str {
     match code {
@@ -90,7 +111,57 @@ fn turn_failure_user_message(code: &str) -> &'static str {
         "turn_transport_error" => "Connection interrupted; please retry",
         "turn_tool_rejected" => "This tool call was not allowed",
         "turn_permission_error" => "Tool authorization did not complete; please retry",
+        "llm_timeout" => "The request timed out; please retry",
+        "llm_unauthorized" => "The model rejected the credentials; check the API Key",
+        "llm_protocol_error" => {
+            "This channel does not speak a supported chat protocol; check the Endpoint and model name"
+        }
+        "llm_network_error" => "Network error talking to the model; please retry",
+        "llm_rate_limited" => "The model is rate-limited; please wait and retry",
+        "llm_upstream_error" => "The model service failed; please retry",
+        "llm_response_too_large" => "The model reply was too large to keep",
+        "model_unavailable" => "The selected model is unavailable; check the model name",
+        "cancelled" => "Turn cancelled",
+        "sidecar_unavailable" => "The assistant is temporarily unavailable; please retry",
         _ => TURN_FAILED_USER_MESSAGE,
+    }
+}
+
+/// 判断回合失败是否建议客户端自动重试；未知码默认不可自动重试。
+fn turn_error_retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "llm_timeout"
+            | "llm_network_error"
+            | "llm_rate_limited"
+            | "llm_upstream_error"
+            | "turn_transport_error"
+            | "turn_session_error"
+            | "turn_permission_error"
+            | "sidecar_unavailable"
+            | "turn_error"
+    )
+}
+
+/// 只接受 allowlist 中的稳定码；ACP `Internal error`、未知文案或疑似正文一律变成 `turn_error`。
+fn classify_prompt_rpc_error(error: &RpcError) -> &'static str {
+    let message = error.message.as_str();
+    PROMPT_ERROR_CODE_ALLOWLIST
+        .iter()
+        .copied()
+        .find(|code| *code == message)
+        .unwrap_or("turn_error")
+}
+
+/// 用稳定码构造回合级 KitError；不携带 RPC data / 响应体。
+fn turn_error_from_code(code: &str) -> KitError {
+    KitError {
+        code: code.to_string(),
+        message: turn_failure_user_message(code).to_string(),
+        details: None,
+        request_id: None,
+        retryable: turn_error_retryable(code),
+        retry_after_ms: None,
     }
 }
 
@@ -3138,12 +3209,22 @@ impl ScopeActor {
                 "turn_completed",
                 "Turn completed",
             ),
-            Err(error) => self.emit_turn_status(
-                &session_id,
-                &submission_id,
-                "error",
-                turn_failure_user_message(&error.message),
-            ),
+            Err(error) => {
+                // 失败真源是回合级 Error；Status error 只关闭 sending，不再承载原因文案。
+                let code = classify_prompt_rpc_error(&error);
+                tracing::debug!(
+                    scope = %self.scope_id,
+                    error_code = code,
+                    "prompt 回合失败，已分类为稳定 kit code"
+                );
+                self.emit_turn_error(&session_id, &submission_id, turn_error_from_code(code));
+                self.emit_turn_status(
+                    &session_id,
+                    &submission_id,
+                    "error",
+                    turn_failure_user_message(code),
+                );
+            }
         }
     }
 
@@ -3336,6 +3417,48 @@ impl ScopeActor {
                     code: code.to_string(),
                     message: message.to_string(),
                 },
+            },
+            true,
+        );
+    }
+
+    /// 发送回合级 Error；不消费终态门，必须在 Status error 之前调用。
+    fn emit_turn_error(&mut self, session_id: &str, submission_id: &str, error: KitError) {
+        let key = (session_id.to_string(), submission_id.to_string());
+        // 已有 cancelled/error/turn_completed 时不再补 Error，避免取消后迟到 prompt 盖住终态。
+        if self.terminal_turns.contains(&key)
+            || self.pending_terminal_events.contains_key(&key)
+            || self.pending_terminal_intents.contains_key(&key)
+        {
+            return;
+        }
+        let Ok(sequence) = self.projector.next_host_sequence(session_id) else {
+            tracing::debug!(
+                scope = %self.scope_id,
+                error_code = %error.code,
+                "回合级 Error 未能分配 sequence，仍继续发送 Status 终态"
+            );
+            return;
+        };
+        let event_id = format!("{session_id}:host:{}:{sequence}", error.code);
+        tracing::debug!(
+            scope = %self.scope_id,
+            error_code = %error.code,
+            retryable = error.retryable,
+            "已发送回合级 KitError"
+        );
+        self.emit_event(
+            KitProductEvent {
+                schema_version: KIT_SCHEMA_VERSION,
+                scope_id: self.scope_id.clone(),
+                session_id: session_id.to_string(),
+                turn_id: Some(submission_id.to_string()),
+                submission_id: Some(submission_id.to_string()),
+                event_id: event_id.clone(),
+                sequence,
+                origin: Origin::Live,
+                block_id: event_id,
+                block: KitBlock::Error(error),
             },
             true,
         );
@@ -3626,7 +3749,8 @@ impl ScopeActor {
     }
 
     /// 结束所有仍登记的 prompt，并撤销对应 PendingRpc，保证每个回合只有一个终态。
-    fn finish_in_flight_turns(&mut self, code: &str, message: &str) {
+    /// `failure` 只在 Status error 路径携带回合级 Error；cancelled 不发 Error。
+    fn finish_in_flight_turns(&mut self, code: &str, message: &str, failure: Option<&KitError>) {
         let turns = std::mem::take(&mut self.in_flight);
         self.pending.retain(|_, pending| {
             !matches!(
@@ -3639,6 +3763,9 @@ impl ScopeActor {
         });
         for (session_id, turn) in turns {
             self.cancel_requested.remove(&session_id);
+            if let Some(failure) = failure {
+                self.emit_turn_error(&session_id, &turn.submission_id, failure.clone());
+            }
             self.emit_turn_status(&session_id, &turn.submission_id, code, message);
         }
     }
@@ -3709,7 +3836,7 @@ impl ScopeActor {
         self.dead = true;
         // ScopeDead 结算必须发生在 ACP shutdown 前，确保 accepted resume 有终止事件。
         self.finish_current_load(LoadOutcome::ScopeDead);
-        self.finish_in_flight_turns("error", TURN_FAILED_USER_MESSAGE);
+        self.finish_in_flight_turns("error", TURN_FAILED_USER_MESSAGE, Some(&error));
         // 给 transient sink failure 一次额外机会；若仍失败则由 dead actor 后续有限重试。
         self.retry_pending_terminal_events();
         self.cleanup_resources();
@@ -3795,7 +3922,7 @@ impl ScopeActor {
             // 主动关闭也属于 ScopeDead；不要让已 accepted 的 cold resume 静默悬挂。
             self.finish_current_load(LoadOutcome::ScopeDead);
             let cancel_result = self.cancel_in_flight_before_shutdown();
-            self.finish_in_flight_turns("cancelled", "Turn cancelled");
+            self.finish_in_flight_turns("cancelled", "Turn cancelled", None);
             // shutdown 不能等待原定时器；已失败的 terminal event 必须立即再试一次。
             self.retry_pending_terminal_events_now();
             let mut cleanup = self.cleanup_resources();
@@ -3875,12 +4002,15 @@ impl ScopeActor {
                 PendingRpc::Prompt {
                     session_id,
                     submission_id,
-                } => self.emit_turn_status(
-                    &session_id,
-                    &submission_id,
-                    "error",
-                    TURN_FAILED_USER_MESSAGE,
-                ),
+                } => {
+                    self.emit_turn_error(&session_id, &submission_id, error.clone());
+                    self.emit_turn_status(
+                        &session_id,
+                        &submission_id,
+                        "error",
+                        error.message.as_str(),
+                    );
+                }
             }
         }
     }
@@ -4554,6 +4684,18 @@ mod tests {
             "The model did not return a valid reply; please retry"
         );
         assert_eq!(
+            turn_failure_user_message("llm_timeout"),
+            "The request timed out; please retry"
+        );
+        assert_eq!(
+            turn_failure_user_message("llm_unauthorized"),
+            "The model rejected the credentials; check the API Key"
+        );
+        assert_eq!(
+            turn_failure_user_message("llm_protocol_error"),
+            "This channel does not speak a supported chat protocol; check the Endpoint and model name"
+        );
+        assert_eq!(
             turn_failure_user_message("unknown"),
             "Reply did not complete; please retry"
         );
@@ -4564,6 +4706,33 @@ mod tests {
         assert!(
             !TURN_FAILED_USER_MESSAGE.contains("sidecar"),
             "默认失败提示不得出现 sidecar"
+        );
+        assert!(turn_error_retryable("llm_timeout"));
+        assert!(!turn_error_retryable("llm_unauthorized"));
+        assert!(!turn_error_retryable("llm_protocol_error"));
+        assert_eq!(
+            classify_prompt_rpc_error(&crate::RpcError {
+                code: -32603,
+                message: "llm_timeout".into(),
+                data: None,
+            }),
+            "llm_timeout"
+        );
+        assert_eq!(
+            classify_prompt_rpc_error(&crate::RpcError {
+                code: -32603,
+                message: "Internal error".into(),
+                data: None,
+            }),
+            "turn_error"
+        );
+        assert_eq!(
+            classify_prompt_rpc_error(&crate::RpcError {
+                code: -32603,
+                message: "secret leaked body".into(),
+                data: None,
+            }),
+            "turn_error"
         );
     }
 
@@ -6069,7 +6238,7 @@ done
                 cancelled: false,
             },
         );
-        actor.finish_in_flight_turns("error", "Terminal error");
+        actor.finish_in_flight_turns("error", "Terminal error", None);
         assert!(
             !actor
                 .terminal_turns

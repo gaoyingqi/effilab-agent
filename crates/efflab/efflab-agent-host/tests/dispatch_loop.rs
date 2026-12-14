@@ -2724,6 +2724,18 @@ fn prompt_transport_eof_finishes_active_turn_once() {
         1,
         "transport EOF 只能发一次 turn terminal"
     );
+    let turn_error = harness.events().into_iter().find(|event| {
+        event.session_id == session_id
+            && event.submission_id.as_deref() == Some("eof-turn")
+            && matches!(&event.block, KitBlock::Error(_))
+    });
+    assert!(
+        matches!(
+            turn_error.as_ref().map(|event| &event.block),
+            Some(KitBlock::Error(error)) if error.code == "sidecar_unavailable"
+        ),
+        "transport EOF 必须留下回合级 sidecar_unavailable Error"
+    );
 }
 
 /// Task 7：显式 actor shutdown 必须终结 active turn，且不能追加第二个终态。

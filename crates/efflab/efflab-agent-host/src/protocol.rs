@@ -673,6 +673,11 @@ impl KitProductEvent {
             }
             // 会话级占用快照同样禁止伪造回合标识，与 session Status 共用 null 不变量。
             KitBlock::ContextUsage { .. } => self.validate_session_identifiers(),
+            KitBlock::Error(_) => match (&self.turn_id, &self.submission_id) {
+                (None, None) => Ok(()),
+                (Some(_), Some(_)) => self.validate_turn_identifiers(),
+                _ => Err(KitProductEventValidationError::TurnIdentifiersMustMatch),
+            },
             _ => Ok(()),
         }
     }
@@ -730,11 +735,15 @@ pub fn is_recoverable_product_event(event: &KitProductEvent) -> bool {
         KitBlock::Status { code, .. } => {
             matches!(code.as_str(), "turn_completed" | "cancelled" | "error")
         }
+        // 带回合标识的 Error 是失败真源，进入可恢复 transcript；会话级 Error 仍是 live 诊断。
+        KitBlock::Error(_) => {
+            matches!(
+                (&event.turn_id, &event.submission_id),
+                (Some(turn_id), Some(submission_id)) if turn_id == submission_id
+            )
+        }
         // ContextUsage 是 live-only 会话快照：永不进入 transcript，replay 不重放。
-        KitBlock::ContextUsage { .. }
-        | KitBlock::Error(_)
-        | KitBlock::Retry { .. }
-        | KitBlock::Unknown { .. } => false,
+        KitBlock::ContextUsage { .. } | KitBlock::Retry { .. } | KitBlock::Unknown { .. } => false,
     }
 }
 
@@ -1170,5 +1179,50 @@ mod tests {
         };
         assert!(!is_recoverable_product_event(&event));
         event.validate().expect("会话级占用快照必须通过出站不变量");
+    }
+
+    fn error_event(turn_id: Option<&str>, submission_id: Option<&str>) -> KitProductEvent {
+        KitProductEvent {
+            schema_version: KIT_SCHEMA_VERSION,
+            scope_id: "scope".to_string(),
+            session_id: "session".to_string(),
+            turn_id: turn_id.map(str::to_string),
+            submission_id: submission_id.map(str::to_string),
+            event_id: "session:host:llm_timeout:1".to_string(),
+            sequence: 1,
+            origin: Origin::Live,
+            block_id: "session:host:llm_timeout:1".to_string(),
+            block: KitBlock::Error(KitError::non_retryable(
+                "llm_timeout",
+                "The request timed out; please retry",
+            )),
+        }
+    }
+
+    /// 带回合标识的 Error 是失败真源，必须进入可恢复 transcript。
+    #[test]
+    fn turn_level_error_event_is_recoverable() {
+        let event = error_event(Some("turn-1"), Some("turn-1"));
+        event.validate().expect("回合级 Error 必须通过标识不变量");
+        assert!(is_recoverable_product_event(&event));
+    }
+
+    /// 无回合标识的 Error 仍是会话诊断，不得进入 transcript。
+    #[test]
+    fn session_level_error_event_is_not_recoverable() {
+        let event = error_event(None, None);
+        event.validate().expect("会话级 Error 必须通过标识不变量");
+        assert!(!is_recoverable_product_event(&event));
+    }
+
+    /// 回合级 Error 不得只带一侧标识。
+    #[test]
+    fn mixed_error_identifiers_fail_validation() {
+        let event = error_event(Some("turn-1"), None);
+        assert_eq!(
+            event.validate(),
+            Err(KitProductEventValidationError::TurnIdentifiersMustMatch)
+        );
+        assert!(!is_recoverable_product_event(&event));
     }
 }

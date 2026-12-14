@@ -22,14 +22,14 @@ use std::process::Command;
 #[cfg(unix)]
 use serde_json::Value;
 
-use efflab_agent_host::{
-    ChildEnvironment, ChildLifecycle, ChildLifecycleOps, HostRuntimeConfig, ProcessSlotState,
-    Supervisor, SupervisorError,
-};
 #[cfg(unix)]
 use efflab_agent_host::{
     ApprovedMcpConfig, ApprovedMcpSpec, HostApp, HostRuntime, KitCommand, KitReply,
     LlmChannelConfig, LlmChannelService, McpServerSpec, ScopeId, SealedSecret, SecretGuard,
+};
+use efflab_agent_host::{
+    ChildEnvironment, ChildLifecycle, ChildLifecycleOps, HostRuntimeConfig, ProcessSlotState,
+    Supervisor, SupervisorError,
 };
 
 #[cfg(unix)]
