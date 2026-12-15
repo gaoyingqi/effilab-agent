@@ -29,7 +29,11 @@ use crate::test_seam::TestSeam;
 const UNASSIGNED_SEQUENCE: u64 = 0;
 
 /// 单个 prompt 允许的最大工具回合数；达到上限后不再执行新工具。
-pub const MAX_TOOL_ROUNDS: usize = 8;
+///
+/// 16 覆盖一次体检加后续只读核查。上限仍在，避免单轮无限调用工具。
+pub const MAX_TOOL_ROUNDS: usize = 16;
+/// 撞上工具回合上限时写入 journal，并放进进程内上下文的固定说明。
+const TOOL_ROUND_LIMIT_NOTE: &str = "上轮已达到工具回合上限，模型请求的最后一批工具没有执行。请基于已有工具结果继续，不要从头重复只读查询。";
 
 const NOOP_TOOL: &str = "GrokBuild:efflab_noop";
 const ALLOW_ONCE: &str = "allow-once";
@@ -220,6 +224,8 @@ pub struct TurnLoop {
     system_prompt: String,
     /// 已由 runtime config 校验的上下文压缩设置；V1 配置回退到固定默认。
     compact: crate::compact::CompactSettings,
+    /// 同一进程内的模型上下文；跨 prompt 保留真实工具结果，不写入 journal。
+    live: LiveTranscriptCache,
     /// debug 构建中的测试执行 spy；release 构建不携带测试接缝。
     #[cfg(debug_assertions)]
     test_seam: Option<TestSeam>,
@@ -236,6 +242,7 @@ impl TurnLoop {
         ready_tools: BTreeSet<String>,
         system_prompt: String,
         compact: crate::compact::CompactSettings,
+        live: LiveTranscriptCache,
     ) -> Self {
         Self {
             repository,
@@ -246,6 +253,7 @@ impl TurnLoop {
             ready_tools,
             system_prompt,
             compact,
+            live,
             #[cfg(debug_assertions)]
             test_seam: None,
         }
@@ -312,16 +320,33 @@ impl TurnLoop {
             .await
             .map_err(TurnLoopError::from)?;
         let mut records = session.records;
-        match self
+        let compact_outcome = self
             .maybe_compact(session_id, prompt_id, &mut records, &cancellation)
-            .await
-        {
-            CompactOutcome::Cancelled => {
-                return self.finish_cancelled(session_id, prompt_id, &control).await;
-            }
-            CompactOutcome::Applied | CompactOutcome::Skipped => {}
+            .await;
+        if matches!(compact_outcome, CompactOutcome::Cancelled) {
+            return self.finish_cancelled(session_id, prompt_id, &control).await;
         }
-        let mut messages = transcript_messages(&records, &self.system_prompt);
+        let journal_messages = transcript_messages(&records, &self.system_prompt);
+        // 压缩已改写 journal 时，旧的进程内快照和摘要重复，退回 journal。
+        let mut messages = if matches!(compact_outcome, CompactOutcome::Applied) {
+            self.live.forget(session_id);
+            tracing::debug!(
+                event = "live_transcript_skipped",
+                reason = "compact_applied",
+                "上下文已压缩，下一轮退回 journal"
+            );
+            journal_messages
+        } else {
+            self.live.resolve(
+                session_id,
+                &records,
+                prompt_id,
+                &self.system_prompt,
+                user_text,
+                journal_messages,
+                self.compact.threshold_tokens(),
+            )
+        };
         let tool_definitions = self.tool_definitions();
         let mut assistant_text = String::new();
         let mut tool_rounds = 0_usize;
@@ -469,7 +494,7 @@ impl TurnLoop {
                     test_seam.wait_if_enabled("after_model_done").await;
                 }
                 return self
-                    .finish_completed(session_id, prompt_id, &control, &assistant_text)
+                    .finish_completed(session_id, prompt_id, &control, &messages, &assistant_text)
                     .await;
             }
             if tool_rounds >= MAX_TOOL_ROUNDS {
@@ -479,14 +504,8 @@ impl TurnLoop {
                     "工具回合达到上限"
                 );
                 return self
-                    .finish_terminal(
-                        session_id,
-                        prompt_id,
-                        &control,
-                        TerminalKind::MaxTurnRequests,
-                    )
-                    .await
-                    .map(|(response, _)| response);
+                    .finish_max_tool_rounds(session_id, prompt_id, &control, messages)
+                    .await;
             }
 
             let round = u32::try_from(tool_rounds).map_err(|_| TurnLoopError::Session)?;
@@ -515,6 +534,7 @@ impl TurnLoop {
                     return self.finish_cancelled(session_id, prompt_id, &control).await;
                 }
                 Ok(ToolRoundResult::Refused) => {
+                    self.live.forget(session_id);
                     return self
                         .finish_terminal(session_id, prompt_id, &control, TerminalKind::Refused)
                         .await
@@ -1365,11 +1385,13 @@ impl TurnLoop {
     }
 
     /// 追加完成快照后再以共享 control 提交 terminal，保证 journal 顺序可恢复。
+    /// 终态成功后才把含真实工具结果的消息留在进程内，供下一句续接。
     async fn finish_completed(
         &self,
         session_id: &str,
         prompt_id: &str,
         control: &TurnControl,
+        messages: &[Value],
         assistant_text: &str,
     ) -> Result<acp::PromptResponse, TurnLoopError> {
         if !assistant_text.is_empty() {
@@ -1390,9 +1412,63 @@ impl TurnLoop {
                     .await;
             }
         }
-        self.finish_terminal(session_id, prompt_id, control, TerminalKind::Completed)
+        let result = self
+            .finish_terminal(session_id, prompt_id, control, TerminalKind::Completed)
+            .await?;
+        if result.1 == TerminalKind::Completed {
+            let mut stored = messages.to_vec();
+            if !assistant_text.is_empty() {
+                stored.push(json!({
+                    "role": "assistant",
+                    "content": assistant_text
+                }));
+            }
+            self.live.remember(session_id, prompt_id, stored);
+        }
+        Ok(result.0)
+    }
+
+    /// 工具回合达到上限：先落固定说明，再提交 max_turn_requests，最后记住已执行的工具结果。
+    async fn finish_max_tool_rounds(
+        &self,
+        session_id: &str,
+        prompt_id: &str,
+        control: &TurnControl,
+        messages: Vec<Value>,
+    ) -> Result<acp::PromptResponse, TurnLoopError> {
+        let snapshot = SessionRecord::assistant_snapshot(
+            UNASSIGNED_SEQUENCE,
+            prompt_id,
+            "assistant-text",
+            TOOL_ROUND_LIMIT_NOTE,
+            false,
+        );
+        if let Err(error) = self
+            .repository
+            .append(session_id, std::slice::from_ref(&snapshot))
             .await
-            .map(|(response, _)| response)
+        {
+            return self
+                .finish_failed(session_id, prompt_id, control, TurnLoopError::from(error))
+                .await;
+        }
+        let mut stored = messages;
+        stored.push(json!({
+            "role": "assistant",
+            "content": TOOL_ROUND_LIMIT_NOTE
+        }));
+        let result = self
+            .finish_terminal(
+                session_id,
+                prompt_id,
+                control,
+                TerminalKind::MaxTurnRequests,
+            )
+            .await?;
+        if result.1 == TerminalKind::MaxTurnRequests {
+            self.live.remember(session_id, prompt_id, stored);
+        }
+        Ok(result.0)
     }
 
     /// 所有终态先取得唯一提交权并写 TurnTerminal，再把 PromptResponse 交给 ACP dispatcher。
@@ -1458,6 +1534,8 @@ impl TurnLoop {
         control: &TurnControl,
         cause: TurnLoopError,
     ) -> Result<acp::PromptResponse, TurnLoopError> {
+        // 失败回合不能让下一句接在过期快照上。
+        self.live.forget(session_id);
         match self
             .finish_terminal(session_id, prompt_id, control, TerminalKind::Failed)
             .await
@@ -1476,6 +1554,7 @@ impl TurnLoop {
         control: &TurnControl,
     ) -> Result<acp::PromptResponse, TurnLoopError> {
         tracing::debug!(event = "turn_cancelled", "turn 收到取消信号");
+        self.live.forget(session_id);
         self.finish_terminal(session_id, prompt_id, control, TerminalKind::Cancelled)
             .await
             .map(|(response, _)| response)
@@ -1638,6 +1717,183 @@ pub(crate) fn emit_context_usage_estimate(
             "上下文占用上报未能入队；仅丢失估算快照，调用方继续"
         );
     }
+}
+
+/// 进程内保留的一轮模型上下文。journal 不保存这份真实工具结果。
+struct StoredLiveTranscript {
+    prompt_id: String,
+    messages: Vec<Value>,
+}
+
+/// 按 session 保存上一轮已经发给模型的消息。进程退出后自然消失。
+#[derive(Clone, Default)]
+pub struct LiveTranscriptCache {
+    inner: Rc<RefCell<BTreeMap<String, StoredLiveTranscript>>>,
+}
+
+impl LiveTranscriptCache {
+    /// 创建空缓存。每个 sidecar 进程一份，由 agent 状态持有。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记住刚刚成功结束的 prompt。同一 session 只保留最新一份。
+    pub(crate) fn remember(&self, session_id: &str, prompt_id: &str, messages: Vec<Value>) {
+        self.inner.borrow_mut().insert(
+            session_id.to_owned(),
+            StoredLiveTranscript {
+                prompt_id: prompt_id.to_owned(),
+                messages,
+            },
+        );
+        tracing::debug!(
+            event = "live_transcript_stored",
+            message_count = self
+                .inner
+                .borrow()
+                .get(session_id)
+                .map(|stored| stored.messages.len())
+                .unwrap_or(0),
+            "已记住本轮模型上下文"
+        );
+    }
+
+    /// 丢掉某个 session 的进程内上下文。关闭、失败和取消都走这里。
+    pub(crate) fn forget(&self, session_id: &str) {
+        if self.inner.borrow_mut().remove(session_id).is_some() {
+            tracing::debug!(
+                event = "live_transcript_forgotten",
+                "已丢弃进程内模型上下文"
+            );
+        }
+    }
+
+    /// 能对上上一轮终态时沿用真实工具结果，否则退回 journal 摘要。
+    pub(crate) fn resolve(
+        &self,
+        session_id: &str,
+        records: &[SessionRecord],
+        prompt_id: &str,
+        system_prompt: &str,
+        new_user_text: &str,
+        journal_messages: Vec<Value>,
+        token_limit: u64,
+    ) -> Vec<Value> {
+        let guard = self.inner.borrow();
+        let live = guard.get(session_id).map(|stored| LiveTranscriptView {
+            prompt_id: stored.prompt_id.as_str(),
+            messages: stored.messages.as_slice(),
+        });
+        select_prompt_messages(
+            live,
+            live_anchor(records, prompt_id),
+            system_prompt,
+            new_user_text,
+            journal_messages,
+            token_limit,
+        )
+    }
+}
+
+/// 选择函数看到的上一轮快照，不拥有缓存。
+pub(crate) struct LiveTranscriptView<'a> {
+    /// 快照对应的已结束 prompt。
+    pub prompt_id: &'a str,
+    /// 上一轮发给模型的消息，含真实工具结果。
+    pub messages: &'a [Value],
+}
+
+/// 找到当前 prompt 之前最近的 turn terminal，作为能否续接的锚点。
+fn live_anchor<'a>(records: &'a [SessionRecord], prompt_id: &str) -> Option<(&'a str, &'a str)> {
+    let user_index = records.iter().rposition(
+        |record| matches!(record, SessionRecord::User { prompt_id: id, .. } if id == prompt_id),
+    )?;
+    records[..user_index]
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            SessionRecord::TurnTerminal {
+                prompt_id, status, ..
+            } => Some((prompt_id.as_str(), status.as_str())),
+            _ => None,
+        })
+}
+
+/// 只有正常结束或工具上限结束的上一轮可以续接。失败和取消必须重读 journal。
+fn live_status_continuable(status: &str) -> bool {
+    status == TERMINAL_COMPLETED || status == TERMINAL_MAX_TURN_REQUESTS
+}
+
+/// 决定本轮发给模型的消息。命中缓存时只在末尾追加新的用户文本。
+fn select_prompt_messages(
+    live: Option<LiveTranscriptView<'_>>,
+    anchor: Option<(&str, &str)>,
+    system_prompt: &str,
+    new_user_text: &str,
+    journal_messages: Vec<Value>,
+    token_limit: u64,
+) -> Vec<Value> {
+    let Some(live) = live else {
+        tracing::debug!(
+            event = "live_transcript_skipped",
+            reason = "no_cache",
+            "没有进程内上下文，使用 journal"
+        );
+        return journal_messages;
+    };
+    let Some((anchor_prompt, status)) = anchor else {
+        tracing::debug!(
+            event = "live_transcript_skipped",
+            reason = "anchor_missing",
+            "找不到上一轮终态，使用 journal"
+        );
+        return journal_messages;
+    };
+    if anchor_prompt != live.prompt_id || !live_status_continuable(status) {
+        tracing::debug!(
+            event = "live_transcript_skipped",
+            reason = "anchor_mismatch",
+            "上一轮终态对不上，使用 journal"
+        );
+        return journal_messages;
+    }
+    if live
+        .messages
+        .first()
+        .and_then(|message| message["content"].as_str())
+        != Some(system_prompt)
+        || live
+            .messages
+            .first()
+            .is_some_and(|message| message["role"] != "system")
+    {
+        tracing::debug!(
+            event = "live_transcript_skipped",
+            reason = "system_mismatch",
+            "系统提示词已变化，使用 journal"
+        );
+        return journal_messages;
+    }
+    let mut continued = live.messages.to_vec();
+    continued.push(json!({
+        "role": "user",
+        "content": new_user_text
+    }));
+    if crate::compact::estimate_messages_tokens(&continued) >= token_limit {
+        tracing::debug!(
+            event = "live_transcript_skipped",
+            reason = "over_budget",
+            token_limit,
+            "进程内上下文超过压缩阈值，使用 journal"
+        );
+        return journal_messages;
+    }
+    tracing::debug!(
+        event = "live_transcript_used",
+        message_count = continued.len(),
+        "下一轮沿用进程内工具结果"
+    );
+    continued
 }
 
 /// 将已持久化的白名单 records 转成模型上下文，并按 round 恢复成对消息。
@@ -1886,10 +2142,12 @@ fn assistant_tool_message(
 #[cfg(test)]
 mod tests {
     use super::{
-        NOOP_TOOL, SessionRecord, TerminalClaim, TerminalKind, TurnControl,
-        is_safe_transcript_tool_name, transcript_messages,
+        LiveTranscriptView, MAX_TOOL_ROUNDS, MCP_TOOL_RESULT, NOOP_TOOL, SessionRecord,
+        TOOL_ROUND_LIMIT_NOTE, TerminalClaim, TerminalKind, TurnControl,
+        is_safe_transcript_tool_name, live_anchor, select_prompt_messages, transcript_messages,
     };
     use crate::session_store::MAX_RECORD_ID_BYTES;
+    use serde_json::json;
 
     /// completion 与 cancel 的先后顺序必须在共享 control 上线性化，且迟到 terminal 不再持久化。
     #[test]
@@ -2392,6 +2650,182 @@ mod tests {
             }),
             "被覆盖前缀不得进入模型上下文: {messages:?}"
         );
+    }
+
+    /// 同一进程的下一句必须接上真实工具结果，而不是 journal 里的固定摘要。
+    #[test]
+    fn live_transcript_keeps_tool_payload_for_the_next_prompt() {
+        let system_prompt = "system";
+        let cached = vec![
+            json!({ "role": "system", "content": system_prompt }),
+            json!({ "role": "user", "content": "检查乱码" }),
+            json!({
+                "role": "assistant",
+                "content": "先看体检",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "purelab__get_health_summary", "arguments": "{\"scope\":\"lib\"}" }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "content": "{\"groups\":[\"missing_identity\"]}"
+            }),
+        ];
+        let records = vec![
+            SessionRecord::user(1, "prompt-a", "检查乱码"),
+            SessionRecord::turn_terminal(2, "prompt-a", "completed"),
+            SessionRecord::user(3, "prompt-b", "使用中文回答"),
+        ];
+        let journal = transcript_messages(&records, system_prompt);
+        let messages = select_prompt_messages(
+            Some(LiveTranscriptView {
+                prompt_id: "prompt-a",
+                messages: &cached,
+            }),
+            live_anchor(&records, "prompt-b"),
+            system_prompt,
+            "使用中文回答",
+            journal,
+            10_000,
+        );
+        let tool = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("下一轮必须保留工具结果");
+        assert_eq!(tool["content"], "{\"groups\":[\"missing_identity\"]}");
+        assert_eq!(
+            messages.last().expect("必须有新用户消息")["content"],
+            "使用中文回答"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message["role"] == "tool" && message["content"] == MCP_TOOL_RESULT)
+                .count(),
+            0
+        );
+    }
+
+    /// 进程重启后没有内存快照，必须退回 journal 摘要。
+    #[test]
+    fn live_transcript_falls_back_to_journal_without_cache() {
+        let records = vec![
+            SessionRecord::user(1, "prompt-a", "检查乱码"),
+            SessionRecord::turn_terminal(2, "prompt-a", "max_turn_requests"),
+            SessionRecord::user(3, "prompt-b", "使用中文回答"),
+        ];
+        let journal = transcript_messages(&records, "system");
+        let messages = select_prompt_messages(
+            None,
+            live_anchor(&records, "prompt-b"),
+            "system",
+            "使用中文回答",
+            journal.clone(),
+            10_000,
+        );
+        assert_eq!(messages, journal);
+    }
+
+    /// 系统提示词变化、锚点不一致或超出压缩阈值时，不得沿用旧快照。
+    #[test]
+    fn live_transcript_rejects_stale_or_oversized_cache() {
+        let cached = vec![
+            json!({ "role": "system", "content": "old-system" }),
+            json!({ "role": "tool", "tool_call_id": "call-1", "content": "secret-payload" }),
+        ];
+        let records = vec![
+            SessionRecord::user(1, "prompt-a", "旧问题"),
+            SessionRecord::turn_terminal(2, "prompt-a", "completed"),
+            SessionRecord::user(3, "prompt-b", "新问题"),
+        ];
+        let journal = transcript_messages(&records, "new-system");
+        let mismatched = select_prompt_messages(
+            Some(LiveTranscriptView {
+                prompt_id: "prompt-a",
+                messages: &cached,
+            }),
+            live_anchor(&records, "prompt-b"),
+            "new-system",
+            "新问题",
+            journal.clone(),
+            10_000,
+        );
+        assert_eq!(mismatched, journal);
+
+        let failed = vec![
+            SessionRecord::user(1, "prompt-a", "旧问题"),
+            SessionRecord::turn_terminal(2, "prompt-a", "failed"),
+            SessionRecord::user(3, "prompt-b", "新问题"),
+        ];
+        let failed_journal = transcript_messages(&failed, "old-system");
+        let rejected = select_prompt_messages(
+            Some(LiveTranscriptView {
+                prompt_id: "prompt-a",
+                messages: &cached,
+            }),
+            live_anchor(&failed, "prompt-b"),
+            "old-system",
+            "新问题",
+            failed_journal.clone(),
+            10_000,
+        );
+        assert_eq!(rejected, failed_journal);
+
+        let oversized = select_prompt_messages(
+            Some(LiveTranscriptView {
+                prompt_id: "prompt-a",
+                messages: &cached,
+            }),
+            live_anchor(&records, "prompt-b"),
+            "old-system",
+            "新问题",
+            journal,
+            1,
+        );
+        assert!(
+            oversized
+                .iter()
+                .all(|message| message["content"] != "secret-payload")
+        );
+    }
+
+    /// 工具回合上限放宽到 16，撞顶时的说明必须进入下一轮。
+    #[test]
+    fn tool_round_limit_is_16_and_note_survives_continuation() {
+        assert_eq!(MAX_TOOL_ROUNDS, 16);
+        let records = vec![
+            SessionRecord::user(1, "prompt-a", "检查乱码"),
+            SessionRecord::assistant_snapshot(
+                2,
+                "prompt-a",
+                "assistant-text",
+                TOOL_ROUND_LIMIT_NOTE,
+                false,
+            ),
+            SessionRecord::turn_terminal(3, "prompt-a", "max_turn_requests"),
+            SessionRecord::user(4, "prompt-b", "继续"),
+        ];
+        let cached = vec![
+            json!({ "role": "system", "content": "system" }),
+            json!({ "role": "assistant", "content": TOOL_ROUND_LIMIT_NOTE }),
+        ];
+        let messages = select_prompt_messages(
+            Some(LiveTranscriptView {
+                prompt_id: "prompt-a",
+                messages: &cached,
+            }),
+            live_anchor(&records, "prompt-b"),
+            "system",
+            "继续",
+            transcript_messages(&records, "system"),
+            10_000,
+        );
+        assert!(messages.iter().any(|message| {
+            message["role"] == "assistant" && message["content"] == TOOL_ROUND_LIMIT_NOTE
+        }));
     }
 
     /// 模型、压缩和持久化失败日志只能记录稳定错误码，不能回显错误值。

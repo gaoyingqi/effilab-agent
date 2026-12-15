@@ -25,7 +25,8 @@ use crate::session_store::{Session, SessionError, SessionRecord, SessionReposito
 #[cfg(debug_assertions)]
 use crate::test_seam::TestSeam;
 use crate::turn_loop::{
-    TurnControl, TurnLoop, TurnLoopError, emit_context_usage_estimate, is_safe_transcript_tool_name,
+    LiveTranscriptCache, TurnControl, TurnLoop, TurnLoopError, emit_context_usage_estimate,
+    is_safe_transcript_tool_name,
 };
 
 /// 当前唯一允许由 ACP wire 调用的扩展逻辑名称；wire 层会带一个前导下划线。
@@ -96,6 +97,8 @@ struct RuntimeState {
     system_prompt: String,
     /// 已由 runtime config 校验的上下文压缩设置；兼容构造器使用 V1 默认。
     compact: crate::compact::CompactSettings,
+    /// 进程内模型上下文。关闭 session 时清掉，避免下一轮读到旧库的工具结果。
+    live_transcript: LiveTranscriptCache,
     /// debug 构建中用于控制异步窗口并记录执行点的测试 seam。
     #[cfg(debug_assertions)]
     test_seam: Option<TestSeam>,
@@ -111,6 +114,7 @@ struct RuntimeDependencies {
     ready_tools: BTreeSet<String>,
     system_prompt: String,
     compact: crate::compact::CompactSettings,
+    live_transcript: LiveTranscriptCache,
 }
 
 /// 在 ACP current-thread LocalSet 中运行的最小 Agent。
@@ -149,6 +153,7 @@ impl MinimalAgent {
                 active_changed: Rc::new(Notify::new()),
                 system_prompt: crate::MINIMAL_SYSTEM_PROMPT.to_owned(),
                 compact: crate::compact::CompactSettings::v1_defaults(),
+                live_transcript: LiveTranscriptCache::new(),
                 #[cfg(debug_assertions)]
                 test_seam: None,
             })),
@@ -214,6 +219,7 @@ impl MinimalAgent {
                 active_changed: Rc::new(Notify::new()),
                 system_prompt: crate::resolve_system_prompt(&system_prompt).to_owned(),
                 compact,
+                live_transcript: LiveTranscriptCache::new(),
                 #[cfg(debug_assertions)]
                 test_seam: None,
             })),
@@ -411,6 +417,7 @@ impl MinimalAgent {
             ready_tools: state.ready_tools.clone(),
             system_prompt: state.system_prompt.clone(),
             compact: state.compact,
+            live_transcript: state.live_transcript.clone(),
         })
     }
 
@@ -455,6 +462,7 @@ impl MinimalAgent {
             state.cancel_latches.remove(session_id);
             state.sessions.remove(session_id);
             state.known_sessions.remove(session_id);
+            state.live_transcript.forget(session_id);
             state.active_changed.clone()
         };
         notify.notify_waiters();
@@ -1058,6 +1066,7 @@ impl acp::Agent for MinimalAgent {
                         dependencies.ready_tools,
                         dependencies.system_prompt,
                         dependencies.compact,
+                        dependencies.live_transcript,
                     );
                     #[cfg(debug_assertions)]
                     let loop_runner = loop_runner.with_test_seam(self.test_seam());
